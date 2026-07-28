@@ -13,4 +13,8 @@ documented inline in `espNowBleBridge.ino`. Android requests MTU 247 so the
 largest supported 200-byte ESP-NOW packet plus its 16-byte header remains one
 BLE notification.
 
+Synthetic sources use the normal `G5` transport and include `TEST=1` in the
+logical payload. The bridge forwards those packets unchanged so the complete
+radio/BLE/app path is tested; winglevlr rejects them at its parser.
+
 Build with `make -j2`. Verify `ESPNOW_CHANNEL` matches the airplane before use.
