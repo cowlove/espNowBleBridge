@@ -27,6 +27,7 @@ static BLECharacteristic *dataCharacteristic;
 static volatile bool phoneConnected = false;
 static uint32_t nextSequence = 0;
 static uint32_t queueDrops = 0;
+static uint32_t bleNotifications = 0;
 
 class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *) override { phoneConnected = true; }
@@ -78,12 +79,23 @@ static void startBle() {
 void setup() {
   Serial.begin(115200);
   rxQueue = xQueueCreate(QUEUE_DEPTH, sizeof(RxPacket));
-  startEspNowReceiver();
   startBle();
+  // BLE startup configures the shared radio/coexistence layer. Establish the
+  // fixed-channel ESP-NOW receiver afterward so BLE initialization cannot
+  // invalidate its receive state.
+  startEspNowReceiver();
   Serial.println("Receive-only ESP-NOW to BLE bridge ready");
 }
 
 void loop() {
+  static uint32_t lastStatsMs = 0;
+  if (millis() - lastStatsMs >= 1000) {
+    lastStatsMs = millis();
+    Serial.printf("stats rx=%lu queueDrops=%lu ble=%lu connected=%d queued=%u\n",
+                  (unsigned long)nextSequence, (unsigned long)queueDrops,
+                  (unsigned long)bleNotifications, phoneConnected,
+                  (unsigned)uxQueueMessagesWaiting(rxQueue));
+  }
   RxPacket packet;
   if (xQueueReceive(rxQueue, &packet, pdMS_TO_TICKS(20)) != pdTRUE) return;
   if (!phoneConnected) return;
@@ -98,4 +110,5 @@ void loop() {
   memcpy(record + 16, packet.payload, packet.length);
   dataCharacteristic->setValue(record, 16 + packet.length);
   dataCharacteristic->notify();
+  bleNotifications++;
 }
