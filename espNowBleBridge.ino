@@ -28,12 +28,22 @@ static volatile bool phoneConnected = false;
 static uint32_t nextSequence = 0;
 static uint32_t queueDrops = 0;
 static uint32_t bleNotifications = 0;
+static volatile uint32_t lastEspNowRxMs = 0;
+static uint32_t espNowRecoveries = 0;
+RTC_NOINIT_ATTR static uint32_t retainedRecoveryMagic;
+RTC_NOINIT_ATTR static uint32_t retainedRecoveryCount;
+static constexpr uint32_t RECOVERY_MAGIC = 0x47355258;  // "G5RX"
+static volatile bool rebootAfterDisconnectRequested = false;
+static volatile uint32_t disconnectedAtMs = 0;
 
 class ServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer *) override { phoneConnected = true; }
-  void onDisconnect(BLEServer *server) override {
+  void onConnect(BLEServer *) override {
+    phoneConnected = true;
+  }
+  void onDisconnect(BLEServer *) override {
     phoneConnected = false;
-    server->startAdvertising();
+    disconnectedAtMs = millis();
+    rebootAfterDisconnectRequested = true;
   }
 };
 
@@ -48,17 +58,22 @@ static void onEspNowReceive(const uint8_t *, const uint8_t *data, int length) {
   RxPacket packet{};
   packet.bridgeSequence = nextSequence++;
   packet.receivedUs = esp_timer_get_time();
+  lastEspNowRxMs = millis();
   packet.length = length;
   memcpy(packet.payload, data, length);
   if (xQueueSend(rxQueue, &packet, 0) != pdTRUE) queueDrops++;
 }
 
-static void startEspNowReceiver() {
+static bool startEspNowReceiver() {
   WiFi.mode(WIFI_STA);
-  ESP_ERROR_CHECK(esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE));
-  ESP_ERROR_CHECK(esp_now_init());
-  ESP_ERROR_CHECK(esp_now_register_recv_cb(onEspNowReceive));
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  if (esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE) != ESP_OK)
+    return false;
+  if (esp_now_init() != ESP_OK) return false;
+  if (esp_now_register_recv_cb(onEspNowReceive) != ESP_OK) return false;
+  esp_wifi_set_promiscuous(true);
   // No peer and no send callback: this firmware never transmits ESP-NOW.
+  return true;
 }
 
 static void startBle() {
@@ -78,22 +93,50 @@ static void startBle() {
 
 void setup() {
   Serial.begin(115200);
+  if (retainedRecoveryMagic != RECOVERY_MAGIC) {
+    retainedRecoveryMagic = RECOVERY_MAGIC;
+    retainedRecoveryCount = 0;
+  }
+  espNowRecoveries = retainedRecoveryCount;
   rxQueue = xQueueCreate(QUEUE_DEPTH, sizeof(RxPacket));
   startBle();
   // BLE startup configures the shared radio/coexistence layer. Establish the
   // fixed-channel ESP-NOW receiver afterward so BLE initialization cannot
   // invalidate its receive state.
-  startEspNowReceiver();
+  if (!startEspNowReceiver()) Serial.println("ERROR: ESP-NOW receiver setup failed");
+  lastEspNowRxMs = millis();
   Serial.println("Receive-only ESP-NOW to BLE bridge ready");
 }
 
 void loop() {
   static uint32_t lastStatsMs = 0;
-  if (millis() - lastStatsMs >= 1000) {
-    lastStatsMs = millis();
-    Serial.printf("stats rx=%lu queueDrops=%lu ble=%lu connected=%d queued=%u\n",
-                  (unsigned long)nextSequence, (unsigned long)queueDrops,
-                  (unsigned long)bleNotifications, phoneConnected,
+  static uint32_t lastHeartbeatMs = 0;
+  uint32_t nowMs = millis();
+  if (rebootAfterDisconnectRequested && nowMs - disconnectedAtMs >= 500) {
+    Serial.println("BLE client disconnected; rebooting bridge to reset shared radio");
+    Serial.flush();
+    retainedRecoveryCount++;
+    ESP.restart();
+  }
+  uint32_t rxAgeMs = nextSequence == 0 ? UINT32_MAX : nowMs - lastEspNowRxMs;
+  if (phoneConnected && nowMs - lastHeartbeatMs >= 1000) {
+    lastHeartbeatMs = nowMs;
+    // Record v1/type 2: rx count, last-rx age ms, queue drops, recoveries.
+    uint8_t heartbeat[18] = {1, 2};
+    memcpy(heartbeat + 2, &nextSequence, 4);
+    memcpy(heartbeat + 6, &rxAgeMs, 4);
+    memcpy(heartbeat + 10, &queueDrops, 4);
+    memcpy(heartbeat + 14, &espNowRecoveries, 4);
+    dataCharacteristic->setValue(heartbeat, sizeof(heartbeat));
+    dataCharacteristic->notify();
+    bleNotifications++;
+  }
+  if (nowMs - lastStatsMs >= 1000) {
+    lastStatsMs = nowMs;
+    Serial.printf("stats rx=%lu age=%lu queueDrops=%lu ble=%lu recoveries=%lu connected=%d queued=%u\n",
+                  (unsigned long)nextSequence, (unsigned long)rxAgeMs,
+                  (unsigned long)queueDrops, (unsigned long)bleNotifications,
+                  (unsigned long)espNowRecoveries, phoneConnected,
                   (unsigned)uxQueueMessagesWaiting(rxQueue));
   }
   RxPacket packet;
