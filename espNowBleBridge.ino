@@ -11,7 +11,7 @@
 static constexpr uint8_t ESPNOW_CHANNEL = 1;
 static constexpr size_t ESPNOW_PACKET_MAX = 200;
 static constexpr size_t QUEUE_DEPTH = 32;
-static constexpr char DEVICE_NAME[] = "G5 Bridge";
+static constexpr char DEVICE_NAME[] = "ESP-NOW Monitor";
 static BLEUUID serviceUuid("7c3c0001-5f68-4d7a-9f4d-9a13d73c0001");
 static BLEUUID dataUuid("7c3c0002-5f68-4d7a-9f4d-9a13d73c0001");
 
@@ -53,8 +53,6 @@ static void onEspNowReceive(const esp_now_recv_info_t *, const uint8_t *data, in
 static void onEspNowReceive(const uint8_t *, const uint8_t *data, int length) {
 #endif
   if (length <= 0 || length > (int)ESPNOW_PACKET_MAX) return;
-  // The bridge is deliberately interested only in autotrim's G5 broadcasts.
-  if (length < 2 || data[0] != 'G' || data[1] != '5') return;
   RxPacket packet{};
   packet.bridgeSequence = nextSequence++;
   packet.receivedUs = esp_timer_get_time();
@@ -105,7 +103,7 @@ void setup() {
   // invalidate its receive state.
   if (!startEspNowReceiver()) Serial.println("ERROR: ESP-NOW receiver setup failed");
   lastEspNowRxMs = millis();
-  Serial.println("Receive-only ESP-NOW to BLE bridge ready");
+  Serial.println("Receive-only ESP-NOW broadcast monitor ready");
 }
 
 void loop() {
